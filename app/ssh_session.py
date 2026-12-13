@@ -59,6 +59,31 @@ df -Ph / 2>/dev/null | awk 'NR==2{print $3 " / " $2}'
 _RE_KV = re.compile(r"(\w+)=(-?\d+)")
 
 
+def load_known_hosts(client):
+    """把 config/known_hosts 装进 SSHClient。返回 True = 文件存在且完好。
+
+    paramiko 遇到一行坏的（编码不对 / key 的 base64 残缺）会拒绝整个文件并抛异常。
+    连接前都要过这一步，不处理的话之后每一次连接都失败，报的还是一句看不懂的错，
+    只能手动删文件才好。所以：坏文件挪开留底，按「第一次连这台机器」重新记指纹。"""
+    path = session_store.KNOWN_HOSTS
+    if not os.path.exists(path):
+        return False
+    try:
+        client.load_host_keys(path)
+        return True
+    except Exception:
+        session_store.quarantine(path)
+        try:
+            # 重建一个空文件再加载一次：AutoAddPolicy 只认「加载成功过的文件名」，
+            # 不这样的话新指纹只留在内存里，下次启动又从头问一遍
+            with open(path, "a", encoding="utf-8"):
+                pass
+            client.load_host_keys(path)
+        except Exception:
+            pass
+        return False
+
+
 def _clamp(v):
     return max(0, min(100, int(v)))
 
@@ -130,8 +155,7 @@ class SshSession(QObject):
         p = self.params
         client = paramiko.SSHClient()
         try:
-            if os.path.exists(session_store.KNOWN_HOSTS):
-                client.load_host_keys(session_store.KNOWN_HOSTS)
+            load_known_hosts(client)
             client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
             kw = dict(
                 hostname=p["host"], port=int(p.get("port") or 22),
@@ -200,9 +224,13 @@ class SshSession(QObject):
     def _read_loop(self):
         if _DBG:
             print("[dbg] read loop start", flush=True)
+        # 只认进循环前拿到的这条通道：close() 在锁里把 self.channel 置 None，
+        # 每圈重新取的话，关会话恰好落在两圈之间会在这抛 'NoneType' 没法 recv，
+        # 变成一句吓人的「连接失败」（telnet.py 同款教训）
+        chan = self.channel
         while self._alive:
             try:
-                data = self.channel.recv(65536)
+                data = chan.recv(65536)
             except socket.timeout:
                 continue
             except EOFError:
@@ -390,7 +418,9 @@ class SshSession(QObject):
                 self.channel.sendall(data)
                 if _DBG:
                     print("[dbg] write %d bytes: %r" % (len(data), data[:60]), flush=True)
-            except OSError as e:
+            except (OSError, EOFError) as e:
+                # paramiko 5.x 对端掉线时 write_all 抛的是 EOFError 不是 OSError，
+                # 一样吞掉：连接死亡瞬间的按键不该刷一屏 traceback
                 if _DBG:
                     print("[dbg] write FAILED: %s" % e, flush=True)
 

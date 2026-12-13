@@ -304,6 +304,9 @@ class SessionView(QWidget):
         return True
 
     def shutdown(self):
+        # 关页后 500ms 的兜底启动定时器（见 __init__ 末尾）别再把这个已关的会话
+        # 重新拉起来：SSH/串口/本地 shell 会各漏一条没人管的连接/进程
+        self._start_pending = False
         if self.sftp is not None:
             self.sftp.close_all_watchers()
         self.manager.close()
@@ -405,12 +408,15 @@ class MainWindow(QMainWindow):
         # 窗口每次都最大化打开；还原成普通窗口时用上次的大小和位置。
         # 记下来的位置要先确认还在某块屏幕上——多显示器拔掉/换了排列后，旧坐标可能
         # 落在屏幕外，那样标题栏就找不到了。
-        geo = settings.get("geometry")
-        if geo and len(geo) == 4 and self._geometry_on_screen(geo):
-            self.setGeometry(*[int(v) for v in geo])
-        sizes = settings.get("side_split")
-        if sizes and len(sizes) == 2:
-            self.vsplit.setSizes([int(x) for x in sizes])
+        try:
+            geo = settings.get("geometry")
+            if geo and len(geo) == 4 and self._geometry_on_screen(geo):
+                self.setGeometry(*[int(v) for v in geo])
+            sizes = settings.get("side_split")
+            if sizes and len(sizes) == 2:
+                self.vsplit.setSizes([int(x) for x in sizes])
+        except Exception:
+            pass      # app.json 被手改成奇怪的值：按默认窗口开，不值得为它启动失败
 
     # ---------- 构建 ----------
     def _build_views(self):
@@ -1000,6 +1006,11 @@ class MainWindow(QMainWindow):
         if isinstance(w, SessionView):
             w.shutdown()
         self.tabs.removeTab(idx)
+        if isinstance(w, SessionView):
+            # removeTab 只把页摘下来、不删（页面还挂在标签栏的内部堆栈上）：
+            # 不自己删的话，每个关掉的会话页（终端缓冲 + 回看历史 + 语法缓存）
+            # 都留到进程退出，内存随开关页单调涨
+            w.deleteLater()
         self._update_opened()
         if self.tabs.count() == 0:
             self.stack.setCurrentIndex(0)

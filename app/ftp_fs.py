@@ -124,8 +124,9 @@ def _parse_list_line(line):
         yy += 2000 if yy < 70 else 1900
         hh, mi = m.group("time").split(":")
         hh = int(hh) % 12 + (12 if m.group("time").upper().endswith("PM") else 0)
+        mi = int(mi[:2])        # "15AM" / "15 PM"：分钟里带着 AM/PM 后缀，先剥掉再转
         try:
-            t = time.mktime((yy, mm, dd, hh, int(mi), 0, 0, 0, -1))
+            t = time.mktime((yy, mm, dd, hh, mi, 0, 0, 0, -1))
         except (OverflowError, ValueError):
             t = 0
         return m.group("name"), bool(m.group("dir")), int(m.group("size") or 0), t
@@ -428,8 +429,10 @@ class FtpSession(BaseSession):
         self._fs_lock = threading.Lock()     # 浏览连接串行用（见 FtpFs._run）
 
     def start(self, cols: int, rows: int):
-        self._gen += 1
-        threading.Thread(target=self._connect_worker, args=(self._gen,), daemon=True).start()
+        with self._lock:
+            self._gen += 1
+            gen = self._gen
+        threading.Thread(target=self._connect_worker, args=(gen,), daemon=True).start()
 
     def _open(self):
         p = self.params
@@ -484,14 +487,22 @@ class FtpSession(BaseSession):
             if gen == self._gen:
                 self.sig_error.emit("FTP 连接失败：%s" % e)
         else:
-            if gen != self._gen:               # 这一次尝试已经作废（连接过程中被关掉或重连过）
+            # 认下连接（检查是否已被作废 + 赋值）与 close() 的作废在同一把锁里做，
+            # 两边不能交错：不然连接进行中关标签，worker 照旧把新连接写回来，
+            # 已登录的连接没人再关，界面还从「已断开」翻回「已连接」
+            # （ssh_session / telnet / serial 都有这把锁，FTP 漏了）
+            with self._lock:
+                stale = gen != self._gen
+                if not stale:
+                    self._ftp = ftp
+                    self._alive = True
+            if stale:
+                # 这一次尝试已经作废：结果不留（不留一条没人看的连接），信号也不发
                 try:
                     ftp.close()
                 except Exception:
                     pass
                 return
-            self._ftp = ftp
-            self._alive = True
             for ln in (ftp.getwelcome() or "").splitlines():
                 self.log_line(ln)
             self.log_line("-- 被动模式：%s · 服务器编码：%s%s" % (
@@ -510,7 +521,22 @@ class FtpSession(BaseSession):
     def reopen(self):
         """浏览连接断了：换一条新的，旧的丢掉（在工作线程里调用，失败把异常抛给调用方）。
         整个会话断开后的手动重连走 BaseSession.reconnect，不是这个。"""
-        old, self._ftp = self._ftp, self._open()
+        with self._lock:
+            gen = self._gen
+        ftp = self._open()                     # 网络往返在锁外，别把 close() 挡在外面
+        with self._lock:
+            if gen != self._gen:
+                # 换连接的过程中会话被关了/重连过：这条新连接没人认，挂上去就成泄漏
+                stale, old = ftp, None
+            else:
+                stale = None
+                old, self._ftp = self._ftp, ftp
+        if stale is not None:
+            try:
+                stale.close()
+            except Exception:
+                pass
+            raise OSError("会话已关闭")
         if old is not None:
             try:
                 old.close()
@@ -532,10 +558,11 @@ class FtpSession(BaseSession):
 
     def close(self):
         self.closed_by_user = True
-        self._gen += 1               # 进行中的连接尝试作废；closed 由这里自己发
-        self._alive = False
-        ftp, self._ftp = self._ftp, None
-        if ftp is not None:
+        with self._lock:
+            self._gen += 1               # 进行中的连接尝试作废；closed 由这里自己发
+            self._alive = False
+            ftp, self._ftp = self._ftp, None
+        if ftp is not None:              # quit 是网络往返，放锁外：worker 还能照常交接
             try:
                 ftp.quit()
             except Exception:

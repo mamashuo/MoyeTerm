@@ -47,11 +47,16 @@ _BOLD = 2
 
 
 def _norm(cfg):
-    cfg = dict(cfg or {})
-    cfg["base"] = cfg.get("base") or "off"
+    # 配置在模块导入时就会被读取；文件被手改成别的形状也不能抛异常，否则整个程序起不来
+    if not isinstance(cfg, dict):
+        return _norm(DEFAULT)
+    cfg = dict(cfg)
+    base = cfg.get("base")
+    cfg["base"] = base if isinstance(base, str) and base else "off"
     cfg["ci"] = bool(cfg.get("ci", True))
     rules = []
-    for r in cfg.get("rules") or []:
+    raw = cfg.get("rules")
+    for r in (raw if isinstance(raw, (list, tuple)) else []):
         if not isinstance(r, dict) or not str(r.get("text") or "").strip():
             continue
         rules.append({
@@ -139,7 +144,15 @@ def build(cfg):
     base = syntax._DEFS.get(cfg["base"])
     if base is not None and base.key == "custom":
         base = None
-    regexes = tuple(compile_rule(r, cfg["ci"]) for r in cfg["rules"])
+    # 写坏的规则（正则语法错等）跳过：不能让一条规则把整个程序拖到起不来。
+    # 「自定义关键字」对话框打开时会逐条校验并标红，用户照着改即可。
+    regexes = []
+    for r in cfg["rules"]:
+        try:
+            regexes.append(compile_rule(r, cfg["ci"]))
+        except (re.error, ValueError, TypeError, OverflowError, RecursionError):
+            continue
+    regexes = tuple(regexes)
 
     def scan(text, _regexes=regexes, _base=base):
         if not text.strip():

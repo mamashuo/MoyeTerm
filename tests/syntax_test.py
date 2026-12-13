@@ -226,6 +226,49 @@ def test_removed_profiles():
     print("  ok  perl / sql 已下线，陈旧 key 回落到 %s" % syntax.DEFAULT)
 
 
+def test_corrupt_custom():
+    """config/syntax_custom.json 被手改坏/损坏时程序也要能启动：
+    规则在模块导入时编译，异常一旦冒出来就是「双击没反应」。"""
+    print("[损坏的自定义关键字配置]")
+    import json
+    import subprocess
+    import tempfile
+    from app import syntax_custom
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    child = ("import sys; sys.path.insert(0, %r); from app import session_store; "
+             "session_store.SYNTAX_CUSTOM_FILE = sys.argv[1]; import app.syntax; "
+             "print('STARTED')" % root)
+    bad = {
+        "坏正则": {"base": "keywords", "ci": True,
+                     "rules": [{"text": "(", "match": "regex"}]},
+        "整个是数组": [1, 2, 3],
+        "rules不是列表": {"rules": 5},
+    }
+    tmp = tempfile.mkdtemp(prefix="moye_badcfg_")
+    path = os.path.join(tmp, "cfg.json")
+    for name, data in bad.items():
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(data, f)
+        p = subprocess.run([sys.executable, "-c", child, path],
+                           capture_output=True, timeout=90)
+        if p.returncode != 0 or b"STARTED" not in p.stdout:
+            FAILS.append("损坏的 syntax_custom.json（%s）让程序起不来：%s"
+                         % (name, p.stderr.decode("utf-8", "replace")[-240:]))
+        else:
+            print("  ok  配置损坏（%s）不影响启动" % name)
+    d = syntax_custom.build({"ci": True, "base": "off", "rules": [
+        {"text": "(", "match": "regex"},
+        {"text": "timeout", "match": "word", "color": "yellow"}]})
+    if d is None or [m[2] for m in d.scan("timeout")] != ["yellow"]:
+        FAILS.append("坏规则没有跳过 / 好规则没生效: %r" % (d.scan("timeout") if d else None))
+    else:
+        print("  ok  坏规则跳过，好规则照常生效")
+    if syntax_custom._norm([1, 2, 3])["rules"] != syntax_custom._norm(syntax_custom.DEFAULT)["rules"]:
+        FAILS.append("非字典配置没有回落到出厂示例")
+    else:
+        print("  ok  非字典配置回落到出厂示例")
+
+
 def test_cmdline():
     print("[cmdline]")
     k = "cmdline"
@@ -262,6 +305,7 @@ if __name__ == "__main__":
     test_unix()
     test_cisco()
     test_removed_profiles()
+    test_corrupt_custom()
     test_cmdline()
     test_describe_rules()
     test_perf()

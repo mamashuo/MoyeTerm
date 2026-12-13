@@ -111,10 +111,11 @@ class TftpClient:
             os.makedirs(d, exist_ok=True)
         done = 0
         expect = 1
+        last_ack = ack0                # 等下一块时超时要重发的包（RFC 1350：重发上一个包）
         with open(local, "wb") as f:
             while True:
                 if first is None:
-                    first = self._recv(ack0)
+                    first = self._recv(last_ack)
                 self._err(first)
                 if struct.unpack("!H", first[:2])[0] != _DATA:
                     first = None                   # 又来一个 OACK：再回一次 ACK 0
@@ -125,12 +126,14 @@ class TftpClient:
                 last = struct.pack("!HH", _ACK, block)
                 if block != (expect & 0xFFFF):     # 重复的旧块：只回 ACK，不写
                     self._sock.send(last)
+                    last_ack = last
                     continue
                 f.write(payload)
                 done += len(payload)
                 if callback:
                     callback(done, 0)
                 self._sock.send(last)
+                last_ack = last                    # 重传时重发的是最后一块的 ACK，不是 ACK 0
                 if len(payload) < self.blksize:
                     break
                 expect += 1
@@ -142,12 +145,14 @@ class TftpClient:
         total = os.path.getsize(local)
         op, first = self._start(_WRQ, remote)
         if op == _OACK:
-            ack0 = struct.pack("!HH", _ACK, 0)
-            self._sock.send(ack0)
-            first = self._recv(ack0)               # 等服务器回 ACK 0
-        self._err(first)
-        if len(first) < 4 or struct.unpack("!HH", first[:4]) != (_ACK, 0):
-            raise TftpError("服务器的应答不符合 TFTP 协议")
+            # RFC 2348：WRQ → OACK → 客户端 ACK 0 → 客户端直接发 DATA 1。服务器收到
+            # DATA 1 之前不会再发任何包——在这等一个不存在的「ACK 0 应答」只会超时失败
+            self._sock.send(struct.pack("!HH", _ACK, 0))
+        else:
+            # 服务器不理会选项：应答直接就是 ACK 0
+            self._err(first)
+            if len(first) < 4 or struct.unpack("!HH", first[:4]) != (_ACK, 0):
+                raise TftpError("服务器的应答不符合 TFTP 协议")
         done = 0
         block = 1
         with open(local, "rb") as f:
@@ -157,7 +162,9 @@ class TftpClient:
                 acked = False
                 for _ in range(self.retries):
                     self._sock.send(pkt)
-                    resp = self._recv(None)
+                    # 超时重传重发当前 DATA 块（RFC 1350：重发最后一个包），
+                    # 和 GET 侧重发最后一块的 ACK 是同一课
+                    resp = self._recv(pkt)
                     self._err(resp)
                     if struct.unpack("!HH", resp[:4]) == (_ACK, block):
                         acked = True

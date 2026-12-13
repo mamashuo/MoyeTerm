@@ -469,6 +469,10 @@ class TerminalWidget(QWidget):
             self.screen.resize(rows, cols)
             self._sel = None
             if self._find_q:
+                # 回看行缓存的折叠文字（_Row.text/_Row.low）是按旧列宽算的，列宽一变
+                # 就全作废：不清的话，命中下标超出新列宽的 cmap 会越界崩，列号也全错
+                for r in self.screen.backlog:
+                    r.text = r.low = None
                 self._find_rescan_all()       # 行宽变了，文字和列号都得重算
             self.sig_resized.emit(cols, rows)
             self.update()
@@ -1347,11 +1351,13 @@ class TerminalWidget(QWidget):
                 break
             spans.append((k, k + len(q)))
             start = k + 1                       # 允许重叠命中
-        if not spans:
-            return 0
         _text, cmap, cwid = self._fold(cells)   # 文字下标 -> 格子列
         if cmap is not None:
-            spans = [(cmap[s], cmap[e - 1] + cwid[e - 1]) for s, e in spans]
+            # 防御：万一 hay 还是旧列宽的缓存、命中下标超出新列宽，丢掉这些命中也别越界
+            spans = [(cmap[s], cmap[e - 1] + cwid[e - 1]) for s, e in spans
+                     if e <= len(cmap)]
+        if not spans:
+            return 0
         if lid not in self._find_hits:
             bisect.insort(self._find_lids, lid)
         self._find_hits[lid] = spans
@@ -1506,7 +1512,9 @@ class TerminalWidget(QWidget):
         if ctrl and shift and key == Qt.Key.Key_C:
             self.copy_selection()
             return
-        if ctrl and key == Qt.Key.Key_A:
+        if ctrl and shift and key == Qt.Key.Key_A:
+            # 全选在 Ctrl+Shift+A：Ctrl+A（\x01）是 readline 的回行首，MobaXterm / PuTTY
+            # 都把它透传给远端——落到下面 Ctrl+A..Z 的通用映射发出去，别在这截住
             self.select_all()
             return
         if ctrl and key in (Qt.Key.Key_C, Qt.Key.Key_Insert) and not shift and self._has_sel():
@@ -1665,25 +1673,34 @@ class TerminalWidget(QWidget):
         不画；退格要擦掉光标前一个字符；回车换行；控制字符画成 ^X。"""
         if len(data) > 1 and data[:1] == b"\x1b":
             return
+
+        def flush(bb):
+            # 退格判断要看「前面这些字符画上去之后」的光标位置，不能攒到最后一起画：
+            # 粘贴进来的整块数据里带退格时，光标还没动过，会把该擦的字漏掉
+            if not bb:
+                return
+            if self._offset:
+                self._offset = 0
+            self.feed(bb)
+            del bb[:]
+
         out = bytearray()
         for b in data:
             if b == 0x1b:
                 continue
-            if b in (0x0d, 0x0a):
-                out += b"\r\n"
-            elif b in (0x08, 0x7f):
+            if b in (0x08, 0x7f):
+                flush(out)
                 if self.screen.cursor.x > 0:
-                    out += b"\b \b"
+                    flush(bytearray(b"\b \b"))
+            elif b in (0x0d, 0x0a):
+                out += b"\r\n"
             elif b == 0x09:
                 out += b"\t"
             elif b < 0x20:
                 out += ("^%c" % (b + 64)).encode("ascii")
             else:
                 out.append(b)
-        if out:
-            if self._offset:
-                self._offset = 0
-            self.feed(bytes(out))
+        flush(out)
 
     # ---------- 焦点 ----------
     def focusInEvent(self, e):

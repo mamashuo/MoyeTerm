@@ -49,6 +49,17 @@ def _ensure_dirs():
         os.makedirs(d, exist_ok=True)
 
 
+def quarantine(path):
+    """读不出来的配置文件挪开留底（改名成 *.corrupt-时间戳）。
+
+    不挪的话程序只能按「空的」继续跑，下一次保存就把它覆盖成空的，
+    里头可能还救得回来的会话 / 指纹就彻底没了。"""
+    try:
+        os.replace(path, "%s.corrupt-%s" % (path, time.strftime("%Y%m%d-%H%M%S")))
+    except OSError:
+        pass
+
+
 class SessionStore:
     """sessions.json：会话列表；密码走 DPAPI。"""
 
@@ -59,14 +70,31 @@ class SessionStore:
 
     def _load(self):
         if not os.path.exists(SESSIONS_FILE):
-            self._sessions = []
             return
         try:
             with open(SESSIONS_FILE, "r", encoding="utf-8") as f:
                 data = json.load(f)
-            self._sessions = data.get("sessions", [])
+            raw = data.get("sessions", [])
+            if not isinstance(raw, list):
+                raise ValueError("sessions 不是一个列表")
         except Exception:
-            self._sessions = []
+            # 写了一半 / 编码不对 / 形状不对：原文件挪开留底，从空的开始
+            quarantine(SESSIONS_FILE)
+            return
+        for s in raw:
+            # 条目不是字典的丢掉；缺 id 的补一个——后面全是按 id 找会话，缺了会崩
+            if isinstance(s, dict):
+                if not s.get("id"):
+                    s["id"] = self._new_id()
+                self._sessions.append(s)
+
+    def _new_id(self):
+        used = {s.get("id") for s in self._sessions}
+        while True:
+            sid = "s_%d" % int(time.time() * 1000)
+            if sid not in used:
+                return sid
+            time.sleep(0.002)
 
     def save(self):
         tmp = SESSIONS_FILE + ".tmp"
@@ -86,7 +114,7 @@ class SessionStore:
     def upsert(self, rec: dict):
         rec = dict(rec)
         if not rec.get("id"):
-            rec["id"] = "s_%d" % int(time.time() * 1000)
+            rec["id"] = self._new_id()
             rec["created"] = time.strftime("%Y-%m-%d %H:%M:%S")
         for i, s in enumerate(self._sessions):
             if s["id"] == rec["id"]:
@@ -132,6 +160,11 @@ class AppSettings:
                     self.data.update(json.load(f))
             except Exception:
                 pass
+        # 手改过的值类型不对（比如把字号写成字符串）就退回默认值：
+        # 这些值后面都是按类型直接用的，类型错了会在启动 / 用到时崩
+        for k, default in _DEFAULT_APP.items():
+            if default is not None and type(self.data.get(k)) is not type(default):
+                self.data[k] = default
 
     def get(self, k):
         return self.data.get(k, _DEFAULT_APP.get(k))

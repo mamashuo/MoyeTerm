@@ -310,6 +310,16 @@ class TransferPanel(QWidget):
             self._row_map.pop(job.id, None)
             if r >= 0:
                 self.model.removeRow(r)
+                # 删掉一行后其余任务的行号全变了，_row_map 还是旧的：照着表里
+                # 现在的位置重建。不重建的话 _refresh 校验不过会在尾部另造一行，
+                # 旧的那行从此冻住（正在传输的任务会留下一个进度不动的假行）
+                self._row_map = {}
+                for i in range(self.model.rowCount()):
+                    it = self.model.item(i, 0)
+                    if it is not None:
+                        jid = it.data(Qt.ItemDataRole.UserRole)
+                        if jid is not None:
+                            self._row_map[jid] = i
 
     def _refresh(self):
         m = self._manager
