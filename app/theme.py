@@ -69,6 +69,9 @@ _LIGHT = {
         "pill_bg": "#2b3038", "pill_fg": "#f1f3f5",
         "led_green": "#2fa84f", "led_amber": "#e0a200", "led_red": "#e0453a",
         "led_gray": "#b4bac4", "gauge_track": "#e6e9ee",
+        # 传输队列进度格的填充色：浅色主题下 accent(#2f6fd0) 整格实心显得太深，
+        # 换浅一档的蓝（2026-12-22 用户要求）；深色的 prog_fill = accent，观感不变
+        "prog_fill": "#a6c8ef",
         "icon": "#3b4250",
     },
 }
@@ -117,6 +120,7 @@ _DARK = {
         "pill_bg": "#1a1a1f", "pill_fg": "#e6e9ed",
         "led_green": "#22d986", "led_amber": "#f5c231", "led_red": "#ff5252",
         "led_gray": "#5b626b", "gauge_track": "#232328",
+        "prog_fill": "#5a9bd8",    # 深色的进度填充 = accent，观感不变（浅色才改浅）
         "icon": "#c3cad4",
     },
 }
@@ -297,6 +301,7 @@ QLineEdit:hover, QSpinBox:hover, QComboBox:hover { border-color: $handle; }
 QLineEdit:focus, QSpinBox:focus, QComboBox:focus { border-color: $accent; }
 QLineEdit:disabled { color: $disabled; }
 QLineEdit#PathEdit { padding-left: 26px; font-family: "Consolas", "Cascadia Mono", monospace; }
+QLineEdit#TabRename { padding: 1px 3px; border-radius: 3px; }
 
 /* 下拉框 / 数字框：右侧必须有看得见的箭头。这几个子控件一旦写进样式表，
    Qt 就不再画 Fusion 自带的箭头，得自己给图。 */
@@ -348,6 +353,10 @@ QHeaderView::section {
     border-bottom: 1px solid $border; border-right: 1px solid $border;
     padding: 5px 8px; font-weight: bold;
 }
+/* 排序箭头必须换成自己的图标：基样式画这支箭头时硬编码成黑色，深色主题里
+   黑对黑（对比度 1.1:1）等于隐形；换成和表头文字同色的 chevron 后两个主题都清楚 */
+QHeaderView::up-arrow { image: url($sort_up); width: 12px; height: 12px; }
+QHeaderView::down-arrow { image: url($sort_down); width: 12px; height: 12px; }
 
 QScrollBar:vertical { background: transparent; width: 10px; margin: 2px; }
 QScrollBar::handle:vertical { background: $handle; min-height: 30px; border-radius: 3px; }
@@ -430,6 +439,8 @@ def make_app_qss() -> str:
     vals["arrow_down"] = qss_icon("chevron-down", vals["text2"], 14)
     vals["arrow_up"] = qss_icon("chevron-up", vals["text2"], 12)
     vals["check_mark"] = qss_icon("check", vals["accent_text"], 13, stroke=3.0)
+    vals["sort_up"] = qss_icon("chevron-up", vals["text2"], 12)
+    vals["sort_down"] = qss_icon("chevron-down", vals["text2"], 12)
     return _APP_QSS.substitute(vals)
 
 

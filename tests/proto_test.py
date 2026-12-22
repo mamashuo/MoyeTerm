@@ -52,12 +52,25 @@ _RRQ, _WRQ, _DATA, _ACK, _ERROR, _OACK = 1, 2, 3, 4, 5, 6
 
 
 class _TftpServer(threading.Thread):
-    """最小 TFTP 服务器：每个传输用一个新的 UDP 套接字（TID），支持 blksize 选项。"""
+    """最小 TFTP 服务器，脾气照 Tftpd64 来（2026-12-21 对着真的 Tftpd64 抓包核对过）：
+    每个传输换一条新的 UDP 套接字（TID）；带选项的请求回 OACK，之后——
+      读请求等客户端的 ACK 0；写请求等客户端的第一块 DATA，先等到 ACK 就判成
+      意外的包，回「错误 4：Illegal TFTP operation」（RFC 2347）。
+    以前这版模拟服务器在 OACK 之后一律等 ACK 0，是照着错误理解写的：
+    「OACK 之后多发 ACK 0」的客户端在这里通过，到真的 Tftpd64 上传必报错误 4。
 
-    def __init__(self, root, port=0):
+    negotiate=False       不理会选项的服务器：块大小固定 512，数据块超过它也回错误 4
+    reject_options=True   把选项当脏数据的服务器：带选项的请求一律回错误 4
+    name_encoding         服务器按什么编码理解文件名（缺省 UTF-8，像 Linux 上的 tftpd-hpa；
+                          Windows 上的 Tftpd64 是本机代码页，中文系统 = GBK）"""
+
+    def __init__(self, root, port=0, negotiate=True, reject_options=False, name_encoding="utf-8"):
         super().__init__(daemon=True)
         self.root = root
-        self.log = []
+        self.negotiate = negotiate
+        self.reject_options = reject_options
+        self.name_encoding = name_encoding
+        self.log = []            # ("rrq"/"wrq", 文件名原始字节, 请求里带的选项)，另有各种异常
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.sock.bind(("127.0.0.1", port))
         self.port = self.sock.getsockname()[1]
@@ -73,24 +86,40 @@ class _TftpServer(threading.Thread):
             except Exception as e:
                 self.log.append(("error", repr(e)))
 
+    def _bad(self, tid, addr, what, detail):
+        self.log.append((what, detail))
+        tid.sendto(struct.pack("!HH", _ERROR, 4) + b"Illegal TFTP operation\0", addr)
+
     def _handle(self, data, addr):
         op = struct.unpack("!H", data[:2])[0]
         parts = data[2:].split(b"\0")
-        name = parts[0].decode("utf-8")
-        self.log.append(("rrq" if op == _RRQ else "wrq", name))
+        raw = parts[0]
         opts = {}
         for i in range(2, len(parts) - 1, 2):
             opts[parts[i].decode().lower()] = parts[i + 1].decode()
-        blk = int(opts.get("blksize", 512))
-        path = os.path.join(self.root, os.path.basename(name))
+        self.log.append(("rrq" if op == _RRQ else "wrq", raw, tuple(sorted(opts))))
+        path = os.path.join(self.root, os.path.basename(raw.decode(self.name_encoding, "replace")))
+        blk = 512
+        first = None
         tid = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         tid.bind(("127.0.0.1", 0))
         tid.settimeout(3)
         try:
-            if opts:
+            if opts and self.reject_options:
+                self._bad(tid, addr, "rejected", tuple(opts))
+                return
+            if opts and self.negotiate:
+                blk = int(opts.get("blksize", 512))
                 tid.sendto(struct.pack("!H", _OACK) + ("blksize\0%d\0" % blk).encode(), addr)
-                d, addr = tid.recvfrom(65536)            # 客户端确认选项：ACK 0
-                if struct.unpack("!H", d[:2])[0] != _ACK:
+                first, addr = tid.recvfrom(65536)
+                head = struct.unpack("!HH", first[:4])
+                if op == _RRQ:
+                    if head != (_ACK, 0):
+                        self._bad(tid, addr, "bad_after_oack", head)
+                        return
+                    first = None                 # ACK 0 收下了，下面才开始发数据
+                elif head[0] != _DATA:
+                    self._bad(tid, addr, "bad_after_oack", head)   # Tftpd64：Peer sent unexpected message
                     return
             if op == _RRQ:
                 if not os.path.exists(path):
@@ -106,23 +135,28 @@ class _TftpServer(threading.Thread):
                             break
                         n += 1
             else:
-                # WRQ：服务器先回 ACK 0，客户端才开始发数据块
-                tid.sendto(struct.pack("!HH", _ACK, 0), addr)
+                if first is None:
+                    tid.sendto(struct.pack("!HH", _ACK, 0), addr)  # 没协商选项的写请求：先回 ACK 0
                 with open(path, "wb") as f:
                     n = 1
                     while True:
-                        d, addr = tid.recvfrom(65536)
-                        if struct.unpack("!H", d[:2])[0] != _DATA or \
-                                struct.unpack("!H", d[2:4])[0] != n:
+                        if first is not None:
+                            d, first = first, None
+                        else:
+                            d, addr = tid.recvfrom(65536)
+                        head = struct.unpack("!HH", d[:4])
+                        if head[0] != _DATA or head[1] != n:
                             continue
-                        chunk = d[4:]
-                        f.write(chunk)
+                        if len(d) - 4 > blk:
+                            self._bad(tid, addr, "oversize", len(d) - 4)
+                            return
+                        f.write(d[4:])
                         tid.sendto(struct.pack("!HH", _ACK, n), addr)
-                        if len(chunk) < blk:
+                        if len(d) - 4 < blk:
                             break
                         n += 1
         except socket.timeout:
-            self.log.append(("timeout", name))
+            self.log.append(("timeout", raw))
         finally:
             tid.close()
 
@@ -164,6 +198,16 @@ def test_tftp():
         check("取不存在的文件要报错", False)
     except TftpError as e:
         check("取不存在的文件要报错", "File not found" in str(e) or "错误" in str(e), e)
+    keep = os.path.join(down, "keep.txt")
+    with open(keep, "wb") as f:
+        f.write(b"old content")
+    try:
+        c.get("nope.txt", keep)
+        refused = False
+    except TftpError:
+        refused = True
+    check("取文件被拒：不碰本地同名文件（以前会把它清成 0 字节）",
+          refused and open(keep, "rb").read() == b"old content", open(keep, "rb").read()[:20])
     try:
         TftpClient("127.0.0.1", 1, timeout=0.5, retries=1).get("a", os.path.join(down, "a"))
         check("没人应答要报错", False)
@@ -171,10 +215,81 @@ def test_tftp():
         check("没人应答要报错", True)
     except OSError as e:
         check("没人应答要报错", True, e)
-    check("服务器看到 4 次取、1 次放", [x for x in srv.log if x[0] in ("rrq", "wrq")][:5]
-          == [("rrq", "small.txt"), ("rrq", "big.bin"), ("wrq", "up.bin"),
-              ("rrq", "exact.bin"), ("rrq", "nope.txt")], srv.log)
+    check("服务器看到 4 次取、1 次放，每个请求都带了 blksize 选项",
+          [x for x in srv.log if x[0] in ("rrq", "wrq")][:5]
+          == [("rrq", b"small.txt", ("blksize",)), ("rrq", b"big.bin", ("blksize",)),
+              ("wrq", b"up.bin", ("blksize",)), ("rrq", b"exact.bin", ("blksize",)),
+              ("rrq", b"nope.txt", ("blksize",))], srv.log[:6])
+    check("OACK 之后没有多发的 ACK（真的 Tftpd64 会判成非法操作、回错误 4）",
+          not any(x[0] == "bad_after_oack" for x in srv.log), srv.log)
+
+    # --- 不理会选项的服务器：块大小要回到 512（RFC 2347：没被确认的选项等于没提过） ---
+    plain = _TftpServer(tmp, port=0, negotiate=False)
+    plain.start()
+    c2 = TftpClient("127.0.0.1", plain.port, timeout=2.0)
+    got2 = os.path.join(down, "big512.bin")
+    c2.get("big.bin", got2)
+    check("不理会选项的服务器：下载按 512 一块收全（不回退的话第一块就被当成传完了）",
+          open(got2, "rb").read() == payload and c2.blksize == 512,
+          (c2.blksize, os.path.getsize(got2)))
+    try:
+        c2.put(big, "up512.bin")
+        up2, d2 = (open(os.path.join(tmp, "up512.bin"), "rb").read() == payload
+                   and not any(x[0] == "oversize" for x in plain.log)), plain.log[-3:]
+    except TftpError as e:
+        up2, d2 = False, e
+    check("不理会选项的服务器：上传按 512 一块发、内容一致", up2 and c2.blksize == 512,
+          (c2.blksize, d2))
+    plain.sock.close()
+    try:
+        c2.port = srv.port                # 同一个客户端对象转回去对会协商的服务器传
+        c2.put(big, "again.bin")
+        again, d2 = open(os.path.join(tmp, "again.bin"), "rb").read() == payload, c2.blksize
+    except TftpError as e:
+        again, d2 = False, e
+    check("上一次回退到 512 不串到下一次传输（重新申请、按服务器给的来）",
+          again and c2.blksize == 1428, d2)
     srv.sock.close()
+
+    # --- 把选项当脏数据的服务器：不带选项再发一次 ---
+    rej = _TftpServer(tmp, port=0, reject_options=True)
+    rej.start()
+    c3 = TftpClient("127.0.0.1", rej.port, timeout=2.0)
+    try:
+        c3.put(small, "plain.txt")
+        ok3, d3 = (open(os.path.join(tmp, "plain.txt"), "rb").read() == b"hello tftp\n"
+                   and c3.blksize == 512), c3.blksize
+    except TftpError as e:
+        ok3, d3 = False, e
+    check("拒绝带选项的请求：不带选项再发一次，照样传上去（RFC 2347）", ok3, d3)
+    check("重发的请求里确实没有选项",
+          [x[2] for x in rej.log if x[0] == "wrq"] == [("blksize",), ()], rej.log)
+    rej.sock.close()
+
+    # --- 文件名编码 ---
+    ansi = _TftpServer(tmp, port=0, name_encoding="mbcs")      # 像 Windows 上的 Tftpd64
+    ansi.start()
+    c4 = TftpClient("127.0.0.1", ansi.port, timeout=2.0)
+    c4.put(small, "中文文件名.bin")
+    made = [x[1] for x in ansi.log if x[0] == "wrq"]
+    check("中文文件名上传：按本机代码页发，服务器存出正确的名字（不是乱码名）",
+          made == ["中文文件名.bin".encode("mbcs")]
+          and os.path.isfile(os.path.join(tmp, "中文文件名.bin")), [ascii(m) for m in made])
+    ansi.sock.close()
+
+    utf8 = _TftpServer(tmp, port=0)          # 缺省按 UTF-8 理解文件名，像 Linux 上的 tftpd-hpa
+    utf8.start()
+    with open(os.path.join(tmp, "配置文件.bin"), "wb") as f:
+        f.write(b"cfg")
+    c5 = TftpClient("127.0.0.1", utf8.port, timeout=2.0)
+    got5 = os.path.join(down, "cfg.bin")
+    c5.get("配置文件.bin", got5)
+    asked = [x[1] for x in utf8.log if x[0] == "rrq"]
+    check("取 UTF-8 存名的中文文件：本机代码页没找到，换 UTF-8 重取就拿到了",
+          open(got5, "rb").read() == b"cfg"
+          and asked[:2] == ["配置文件.bin".encode("mbcs"), "配置文件.bin".encode("utf-8")],
+          [ascii(a) for a in asked])
+    utf8.sock.close()
 
 
 # ================= B. Telnet =================

@@ -12,7 +12,6 @@
 """
 import os
 import posixpath
-import re
 import stat as statmod
 import time
 from collections import OrderedDict
@@ -24,7 +23,7 @@ from PySide6.QtGui import (QFont, QFontMetrics, QKeySequence, QShortcut, QStanda
 from PySide6.QtWidgets import (QAbstractItemView, QFileDialog, QHBoxLayout,
                                QHeaderView, QInputDialog, QLabel, QLineEdit,
                                QMenu, QMessageBox, QProgressBar, QProgressDialog,
-                               QStackedWidget, QToolButton, QTreeView,
+                               QStackedWidget, QStyle, QToolButton, QTreeView,
                                QVBoxLayout, QWidget)
 
 from . import icons
@@ -32,7 +31,7 @@ from . import session_store
 from . import theme
 from .ssh_session import run_async
 from .statusbar import ElideLabel
-from .transfer import TransferManager, human_size
+from .transfer import TransferManager, human_size, natkey
 
 ROLE_PATH = Qt.ItemDataRole.UserRole + 1
 ROLE_ISDIR = Qt.ItemDataRole.UserRole + 2
@@ -40,7 +39,6 @@ ROLE_SIZE = Qt.ItemDataRole.UserRole + 3
 ROLE_MTIME = Qt.ItemDataRole.UserRole + 4
 
 _COL_NAME, _COL_SIZE, _COL_PERM, _COL_OWNER, _COL_MTIME = 0, 1, 2, 3, 4
-_RE_NUM = re.compile(r"(\d+)")
 
 _TYPE_CHARS = ((statmod.S_ISDIR, "d"), (statmod.S_ISLNK, "l"), (statmod.S_ISCHR, "c"),
                (statmod.S_ISBLK, "b"), (statmod.S_ISFIFO, "p"), (statmod.S_ISSOCK, "s"))
@@ -106,12 +104,6 @@ def _mtime_str(ts):
         return "-"
 
 
-def _natkey(name):
-    """自然排序：file2 排在 file10 前面。"""
-    return tuple((1, int(t)) if t.isdigit() else (0, t.lower())
-                 for t in _RE_NUM.split(name))
-
-
 def _friendly(e):
     return str(e) or e.__class__.__name__
 
@@ -131,6 +123,80 @@ class _SortProxy(QSortFilterProxyModel):
 
     def lessThan(self, left, right):   # 不走逐比较排序
         return False
+
+
+class _StretchHeader(QHeaderView):
+    """文件列表的表头：「名称」列默认占满剩余宽度，但它和其他列一样能拖。
+
+    Qt 的「占满剩余宽度」（Stretch）列不响应拖拽——鼠标落在它的分界线上，基类认为
+    这一列不可调，光标是普通箭头，怎么拖都没反应。这里在按下时判断：落在名称列
+    右边界的热区里（热区半宽和基类自己用的一致），就先把这一列换成手动模式（宽度
+    保持当前值），再交给基类照常拖，拖动的就是名称列。只是点了一下没拖，松开时
+    换回占满；拖窄以后右边会留出空白，双击它的分界线恢复占满。"""
+
+    def __init__(self, stretch_col, parent=None):
+        super().__init__(Qt.Orientation.Horizontal, parent)
+        self._stretch_col = stretch_col
+        self._switched_size = None     # 这次按下把占满列换成了手动模式：记下当时的宽度
+        self._own_cursor = False       # 表头视口上的左右箭头光标是不是我们自己设的
+        # 换表头不会带上 QTreeView 自带表头的几项默认值（实测有 5 处不同），照抄过来
+        self.setSectionsMovable(True)
+        self.setFirstSectionMovable(False)
+        self.setDefaultAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        self.setStretchLastSection(True)
+        self.setVisible(True)
+
+    def _near_edge(self, pos):
+        """pos 是否落在占满那一列右边界的热区里。"""
+        c = self._stretch_col
+        if c < 0 or c >= self.count() or self.isSectionHidden(c):
+            return False
+        edge = self.sectionViewportPosition(c) + self.sectionSize(c)
+        margin = max(2, self.style().pixelMetric(QStyle.PixelMetric.PM_HeaderMargin) // 2)
+        return abs(pos.x() - edge) <= margin
+
+    def _stretching(self):
+        return self.sectionResizeMode(self._stretch_col) == QHeaderView.ResizeMode.Stretch
+
+    def mousePressEvent(self, e):
+        if (e.button() == Qt.MouseButton.LeftButton and self._stretching()
+                and self._near_edge(e.position().toPoint())):
+            c = self._stretch_col
+            self._switched_size = self.sectionSize(c)
+            self.setSectionResizeMode(c, QHeaderView.ResizeMode.Interactive)
+            self.resizeSection(c, self._switched_size)
+        super().mousePressEvent(e)
+
+    def mouseReleaseEvent(self, e):
+        super().mouseReleaseEvent(e)
+        if (self._switched_size is not None
+                and self.sectionSize(self._stretch_col) == self._switched_size):
+            # 按在热区里但没拖动：别因为点了一下就让名称列失去占满
+            self.setSectionResizeMode(self._stretch_col, QHeaderView.ResizeMode.Stretch)
+        self._switched_size = None
+
+    def mouseMoveEvent(self, e):
+        on_edge = (e.buttons() == Qt.MouseButton.NoButton and self._stretching()
+                   and self._near_edge(e.position().toPoint()))
+        if self._own_cursor and not on_edge:
+            # 上次的光标是我们自己设的，基类不会替我们收回：离开分界线时先撤掉，
+            # 再让基类按新位置决定（落到别的列的分界线上它会给自己的左右箭头）
+            self._own_cursor = False
+            self.viewport().unsetCursor()
+        super().mouseMoveEvent(e)
+        if on_edge:
+            # 基类认为占满列不可调，不给左右箭头光标；这里补上，让人看得出这里能拖
+            self._own_cursor = True
+            self.viewport().setCursor(Qt.CursorShape.SplitHCursor)
+
+    def mouseDoubleClickEvent(self, e):
+        if e.button() == Qt.MouseButton.LeftButton and self._near_edge(e.position().toPoint()):
+            # 双击名称列的分界线：恢复占满剩余宽度
+            self._switched_size = None
+            self.setSectionResizeMode(self._stretch_col, QHeaderView.ResizeMode.Stretch)
+            e.accept()
+            return
+        super().mouseDoubleClickEvent(e)
 
 
 class _SftpView(QTreeView):
@@ -290,6 +356,7 @@ class SftpPanel(QWidget):
         self.proxy.setSourceModel(self.model)
         self.stack = QStackedWidget()
         self.view = _SftpView(self)
+        self.view.setHeader(_StretchHeader(_COL_NAME))   # 名称列能拖的表头（必须在挂模型之前换）
         self.view.setModel(self.proxy)
         self.view.setRootIsDecorated(False)
         self.view.setItemsExpandable(False)
@@ -591,7 +658,7 @@ class SftpPanel(QWidget):
             return _owner_text(e).lower()
         if c == _COL_MTIME:
             return float(e.st_mtime or 0)
-        return _natkey(e.filename)
+        return natkey(e.filename)
 
     def _on_sort(self, column, order):
         desc = order == Qt.SortOrder.DescendingOrder

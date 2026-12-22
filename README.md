@@ -46,3 +46,7 @@ Python 3 · PySide6 · paramiko · pyte · pyserial
 ## License
 
 [MIT](LICENSE)
+
+## 更新记录
+
+历史改动见 [CHANGELOG.md](CHANGELOG.md)。

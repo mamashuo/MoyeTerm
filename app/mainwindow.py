@@ -32,13 +32,24 @@ from .tftp_panel import TftpPanel
 from .transfer import TransferManager, TransferPanel, human_size
 
 _MSG_SECONDS = 12      # 状态栏消息自动消失的秒数
+APP_BUILD_DATE = "2026.12.22"   # 「关于」里展示的最新版修改日期（每轮改动更新这一处）
+
+
+def _about_text():
+    """关于对话框的正文（独立成函数：离屏测试直接取文本断言，弹模态框测不了）。"""
+    return ("<h3>MoyeTerm</h3>"
+            "<p>最新版本修改日期：" + APP_BUILD_DATE + "</p>"
+            "<p>轻量的 SSH / Telnet / 串口 / 本地终端 / FTP / TFTP 客户端，Python + PySide6 + paramiko + pyte。</p>"
+            "<p>语法高亮与 MobaXterm 同款：对终端里的全部内容按定义着色，"
+            "在终端里右键 → 「语法高亮」切换、查看规则详情或关闭。</p>")
 
 
 class _TabBar(QTabBar):
     """标签栏：在选中标签顶部画一条强调色短线（样式表画不了的细节）；
-    鼠标中键点在哪个标签上，就关掉哪个（不改当前选中的标签）。"""
+    鼠标中键点在哪个标签上，就关掉哪个（不改当前选中的标签）；双击哪个标签就重命名哪个。"""
 
     sig_middle_close = Signal(int)    # 中键松开时所在的标签序号
+    sig_rename = Signal(int)         # 双击的标签序号
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -59,6 +70,15 @@ class _TabBar(QTabBar):
             e.accept()
             return
         super().mouseReleaseEvent(e)
+
+    def mouseDoubleClickEvent(self, e):
+        if e.button() == Qt.MouseButton.LeftButton:
+            i = self.tabAt(e.position().toPoint())
+            if i >= 0:
+                self.sig_rename.emit(i)
+                e.accept()
+                return
+        super().mouseDoubleClickEvent(e)
 
     def paintEvent(self, e):
         super().paintEvent(e)
@@ -92,6 +112,7 @@ class SessionView(QWidget):
         self.log_path = None          # 这个会话的日志文件（状态栏的日志指示器指着它）
         self.last_error = ""
         self.stats = {}               # 最近一份远端资源数据（切标签回来时状态栏直接复用）
+        self.custom_name = None       # 手动改过的标签名（None = 没改过，用会话名）
 
         self.session = create_session(params)
         self.manager = TransferManager(self.session)
@@ -319,7 +340,9 @@ class SessionView(QWidget):
         self.session.close()
 
     def display_name(self):
-        return self.params.get("name") or protocols.label_of(self.params)
+        # 手动改过的标签名优先：重连、连接状态变化都不会把它冲掉
+        # （MobaXterm 也是这样：改过名的标签，名字是锁定的）
+        return self.custom_name or self.params.get("name") or protocols.label_of(self.params)
 
     def session_key(self):
         return protocols.label_of(self.params)
@@ -385,11 +408,30 @@ class WelcomeWidget(QWidget):
         self.b_settings.setIcon(icons.icon("settings", theme.U("text2"), 16))
 
 
+class _RenameEdit(QLineEdit):
+    """改标签名用的小输入框（盖在标签上）：回车确认、Esc 取消、点别处失焦也算确认。"""
+
+    sig_done = Signal(bool)          # True = 确认，False = 取消
+
+    def keyPressEvent(self, e):
+        if e.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            self.sig_done.emit(True)
+        elif e.key() == Qt.Key.Key_Escape:
+            self.sig_done.emit(False)
+        else:
+            super().keyPressEvent(e)
+
+    def focusOutEvent(self, e):
+        super().focusOutEvent(e)
+        self.sig_done.emit(True)
+
+
 class MainWindow(QMainWindow):
     def __init__(self, settings, store):
         super().__init__()
         self.settings = settings
         self.store = store
+        self._tab_editor = None     # 正在改名的标签：(输入框, 标签页)；None = 没在改
         self.setWindowTitle("MoyeTerm")
         self.setWindowIcon(icons.app_icon())
         self.resize(1320, 840)
@@ -432,6 +474,9 @@ class MainWindow(QMainWindow):
         tb.setUsesScrollButtons(True)
         tb.setIconSize(QSize(18, 18))
         tb.sig_middle_close.connect(self._close_tab)     # 中键点标签 = 关闭
+        tb.sig_rename.connect(self.rename_tab)           # 双击标签 = 重命名
+        tb.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        tb.customContextMenuRequested.connect(self._tab_menu)
         self.tabs.setTabBar(tb)
         self.tabs.currentChanged.connect(self._tab_changed)
 
@@ -499,8 +544,6 @@ class MainWindow(QMainWindow):
         self.m_local.aboutToShow.connect(self._fill_local_menu)
         self.b_local.setMenu(self.m_local)
         self.b_local.clicked.connect(lambda: self.open_local_terminal())
-        tb.addWidget(self.b_local)
-        tb.addSeparator()
 
         a_new = self._act("plus", "新建会话", tip="新建会话（Ctrl+N）")
         a_new.setShortcut(QKeySequence("Ctrl+N"))
@@ -528,10 +571,12 @@ class MainWindow(QMainWindow):
         self.b_font_up.setToolTip("终端字体加大")
         self.b_font_up.clicked.connect(lambda: self._font_delta(1))
 
+        # 工具栏顺序（2026-12-22 用户定的前三）：新建会话、会话栏、本地终端
         tb.addAction(a_new)
+        tb.addAction(self.a_sidebar)
+        tb.addWidget(self.b_local)
         tb.addSeparator()
-        for a in (self.a_sidebar, self.a_transfer):
-            tb.addAction(a)
+        tb.addAction(self.a_transfer)
         tb.addSeparator()
         tb.addAction(self.a_log)
         tb.addWidget(self.b_font_dn)
@@ -539,8 +584,9 @@ class MainWindow(QMainWindow):
         tb.addSeparator()
         tb.addAction(self.a_settings)
         # 菜单栏删了（v9：和工具栏重复）。没重复的几个入口都有别的去处：
-        # 新建本地终端 = 工具栏最左；编辑会话 = 会话栏右键；清屏 = 终端右键；
-        # 退出 = 窗口叉叉。剩下的「关于」通过伸缩占位右对齐到工具栏最右（窗口关闭按钮下方）。
+        # 新建会话在工具栏最左、本地终端第三（都有按钮）；编辑会话 = 会话栏右键；
+        # 清屏 = 终端右键；退出 = 窗口叉叉。剩下的「关于」通过伸缩占位右对齐到
+        # 工具栏最右（窗口关闭按钮下方）。
         spacer = QWidget()
         spacer.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         spacer.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
@@ -1003,6 +1049,9 @@ class MainWindow(QMainWindow):
 
     def _close_tab(self, idx):
         w = self.tabs.widget(idx)
+        if self._tab_editor is not None and self._tab_editor[1] is w:
+            # 正在改名的标签被关掉：改名作废。不然等输入框失焦时再来找这个页面，它已经被删了
+            self._rename_done(False)
         if isinstance(w, SessionView):
             w.shutdown()
         self.tabs.removeTab(idx)
@@ -1026,6 +1075,60 @@ class MainWindow(QMainWindow):
         i = self.tabs.currentIndex()
         if i >= 0:
             self._close_tab(i)
+
+    # ---------- 标签页重命名（右键菜单，或双击标签） ----------
+    def _tab_menu(self, pos):
+        tb = self.tabs.tabBar()
+        idx = tb.tabAt(pos)
+        view = self.tabs.widget(idx) if idx >= 0 else None
+        if not isinstance(view, SessionView):
+            return
+        m = QMenu(self)
+        for text, fn in self._tab_menu_items(view):
+            m.addAction(text, fn)
+        m.exec(tb.mapToGlobal(pos))
+
+    def _tab_menu_items(self, view):
+        """标签右键菜单的条目：[(文字, 动作)]。"""
+        items = [("重命名标签页", lambda: self.rename_tab(self.tabs.indexOf(view)))]
+        if view.custom_name:
+            items.append(("恢复默认名称", lambda: self._set_tab_name(view, None)))
+        return items
+
+    def _set_tab_name(self, view, name):
+        view.custom_name = name
+        self._refresh_tab(view)
+
+    def rename_tab(self, idx):
+        """就地改标签名：在标签上盖一个输入框，预填当前的名字并全选。
+        只是这个标签页的名字，不写回会话记录；关掉标签页就没了。"""
+        tb = self.tabs.tabBar()
+        view = self.tabs.widget(idx) if 0 <= idx < self.tabs.count() else None
+        if not isinstance(view, SessionView) or self._tab_editor is not None:
+            return
+        ed = _RenameEdit(tb)
+        ed.setObjectName("TabRename")
+        ed.setGeometry(tb.tabRect(idx).adjusted(5, 3, -5, -3))
+        ed.setText(view.display_name())
+        ed.selectAll()
+        self._tab_editor = (ed, view)
+        ed.sig_done.connect(self._rename_done)
+        ed.show()
+        ed.setFocus(Qt.FocusReason.OtherFocusReason)
+
+    def _rename_done(self, ok):
+        ed, view = self._tab_editor or (None, None)
+        self._tab_editor = None
+        if ed is None:
+            return
+        text = ed.text().strip()
+        ed.hide()
+        ed.deleteLater()
+        if ok:
+            # 清空后回车 = 恢复默认名字
+            self._set_tab_name(view, text or None)
+        if self.active_view() is view:
+            view.terminal.setFocus()
 
     def disconnect_active(self):
         v = self.active_view()
@@ -1120,12 +1223,7 @@ class MainWindow(QMainWindow):
         self.sidebar.reload()
 
     def _about(self):
-        QMessageBox.about(
-            self, "关于 MoyeTerm",
-            "<h3>MoyeTerm</h3>"
-            "<p>轻量的 SSH / Telnet / 串口 / 本地终端 / FTP / TFTP 客户端，Python + PySide6 + paramiko + pyte。</p>"
-            "<p>语法高亮与 MobaXterm 同款：对终端里的全部内容按定义着色，"
-            "在终端里右键 → 「语法高亮」切换、查看规则详情或关闭。</p>")
+        QMessageBox.about(self, "关于 MoyeTerm", _about_text())
 
     # ---------- 工具动作 ----------
     def _toggle_sidebar(self, on):

@@ -14,6 +14,7 @@
 """
 import faulthandler
 import os
+import re
 import sys
 import tempfile
 import time
@@ -397,6 +398,77 @@ def main():
           wait_until(lambda: v.sftp.cwd == "/firmware" and v.sftp.stack.currentWidget() is v.sftp.view
                      and v.sftp.model.rowCount() == 3, 12),
           (v.sftp.cwd, v.sftp._pending, v.sftp.model.rowCount()))
+    win.grab()
+
+    # ================= C3. 文件面板：名称列能拖 =================
+    print("== C3. 名称列能拖 ==", flush=True)
+    from PySide6.QtWidgets import QHeaderView            # noqa: E402
+    from app.sftp_panel import _COL_NAME, _COL_SIZE, _StretchHeader   # noqa: E402
+    panel = v.sftp
+    hh = panel.view.header()
+    vp = hh.viewport()
+    pump(60)
+    Stretch, Interactive = QHeaderView.ResizeMode.Stretch, QHeaderView.ResizeMode.Interactive
+    L, LB = Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton
+    edge = lambda: hh.sectionViewportPosition(_COL_NAME) + hh.sectionSize(_COL_NAME)   # noqa: E731
+    total = lambda: sum(hh.sectionSize(i) for i in range(5))                           # noqa: E731
+    y = max(4, vp.height() // 2)
+    check("文件面板用的是可拖的表头", isinstance(hh, _StretchHeader), type(hh).__name__)
+    check("换表头后 QTreeView 自带表头的默认值都在：文字左对齐、列可拖动、首列不可拖、表头可见",
+          int(hh.defaultAlignment()) == int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+          and hh.sectionsMovable() and not hh.isFirstSectionMovable() and not hh.isHidden(),
+          (int(hh.defaultAlignment()), hh.sectionsMovable(), hh.isFirstSectionMovable(), hh.isHidden()))
+    check("名称列默认占满剩余宽度", hh.sectionResizeMode(_COL_NAME) == Stretch and total() == vp.width(),
+          (hh.sectionSize(_COL_NAME), vp.width(), total()))
+    w0 = hh.sectionSize(_COL_NAME)
+
+    def drag(x0, dx):
+        mouse(vp, QEvent.Type.MouseButtonPress, x0, y, L)
+        steps = max(1, abs(dx) // 4)
+        for i in range(1, steps + 1):
+            mouse(vp, QEvent.Type.MouseMove, x0 + dx * i // steps, y, LB)
+        mouse(vp, QEvent.Type.MouseButtonRelease, x0 + dx, y, L)
+        pump(40)
+
+    sort0 = (hh.sortIndicatorSection(), hh.sortIndicatorOrder())
+    mouse(vp, QEvent.Type.MouseMove, edge() - 1, y, Qt.MouseButton.NoButton)
+    check("悬停在名称列右边界上：左右箭头光标", vp.cursor().shape() == Qt.CursorShape.SplitHCursor,
+          vp.cursor().shape())
+    mouse(vp, QEvent.Type.MouseMove, 4, y, Qt.MouseButton.NoButton)
+    check("离开边界：恢复普通箭头", vp.cursor().shape() == Qt.CursorShape.ArrowCursor, vp.cursor().shape())
+    drag(edge() - 1, 60)
+    check("拖名称列右边界 → 名称列变宽 60（以前占满模式的列怎么拖都不动）",
+          hh.sectionSize(_COL_NAME) == w0 + 60 and hh.sectionResizeMode(_COL_NAME) == Interactive,
+          (w0, hh.sectionSize(_COL_NAME), hh.sectionResizeMode(_COL_NAME)))
+    w1 = hh.sectionSize(_COL_NAME)
+    drag(edge() - 1, -120)
+    check("往左拖 → 名称列变窄 120", hh.sectionSize(_COL_NAME) == w1 - 120, (w1, hh.sectionSize(_COL_NAME)))
+    w2 = hh.sectionSize(_COL_NAME)
+    win_w = win.width()
+    win.resize(win_w + 120, win.height())
+    pump(150)
+    check("手动调过之后面板变宽：名称列保持用户设的宽度", hh.sectionSize(_COL_NAME) == w2,
+          (w2, hh.sectionSize(_COL_NAME)))
+    mouse(vp, QEvent.Type.MouseButtonPress, edge(), y, L)
+    mouse(vp, QEvent.Type.MouseButtonRelease, edge(), y, L)
+    mouse(vp, QEvent.Type.MouseButtonDblClick, edge(), y, L)
+    mouse(vp, QEvent.Type.MouseButtonRelease, edge(), y, L)
+    pump(60)
+    check("双击名称列右边界 → 恢复占满剩余宽度",
+          hh.sectionResizeMode(_COL_NAME) == Stretch and total() == vp.width() and hh.sectionSize(_COL_NAME) > w2,
+          (hh.sectionSize(_COL_NAME), vp.width(), total()))
+    check("双击边界不算点表头：排序没有变", (hh.sortIndicatorSection(), hh.sortIndicatorOrder()) == sort0)
+    click(vp, edge() - 1, y)
+    pump(40)
+    check("只在边界上点一下没拖：名称列仍然占满", hh.sectionResizeMode(_COL_NAME) == Stretch,
+          hh.sectionResizeMode(_COL_NAME))
+    n1, s1 = hh.sectionSize(_COL_NAME), hh.sectionSize(_COL_SIZE)
+    drag(hh.sectionViewportPosition(_COL_SIZE) + hh.sectionSize(_COL_SIZE) - 1, 30)
+    check("拖「大小」列的右边界：大小列变宽、名称列让出同样的宽度，总宽仍等于视口",
+          hh.sectionSize(_COL_SIZE) == s1 + 30 and hh.sectionSize(_COL_NAME) == n1 - 30 and total() == vp.width(),
+          (n1, hh.sectionSize(_COL_NAME), s1, hh.sectionSize(_COL_SIZE), total(), vp.width()))
+    win.resize(win_w, win.height())
+    pump(120)
     win.grab()
     close_active(win)
 
@@ -885,6 +957,339 @@ def main():
           wait_until(lambda: v.state == "closed" and v.last_error, 15)
           and "COM250" in v.last_error and "没有这个串口" in v.last_error, v.last_error)
     close_active(win)
+
+    # ================= J. 传输队列：完成时间 + 点标题排序 =================
+    print("== J. 传输队列 ==", flush=True)
+    from app.transfer import TransferManager, TransferPanel, _COLS      # noqa: E402
+    tq = os.path.join(TMP, "tq")
+    os.makedirs(tq)
+    for n, size in (("b.txt", 100), ("fail-x.bin", 300), ("slow-one.bin", 5000)):
+        with open(os.path.join(tq, n), "wb") as f:
+            f.write(b"\0" * size)
+
+    class _FakeSftp:
+        needs_dirs = False
+
+        def put(self, local, remote, callback=None):
+            self._run(remote, os.path.getsize(local), callback)
+
+        def get(self, remote, local, callback=None):
+            self._run(remote, 1000 if "a10" in remote else 9, callback)
+
+        @staticmethod
+        def _run(remote, size, callback):
+            if remote.startswith("fail"):
+                raise OSError("connection reset by peer")
+            if remote.startswith("slow"):
+                for _ in range(200):            # 约 10 秒：测试期间一直是「传输中」，最后取消掉
+                    time.sleep(0.05)
+                    callback(size // 200, size)
+                return
+            callback(size, size)
+
+        def close(self):
+            pass
+
+    class _FakeSession:
+        protocol = "ssh"
+
+        def open_sftp(self):
+            return _FakeSftp()
+
+    panel = TransferPanel()
+    panel.resize(900, 300)
+    panel.show()
+    mgr = TransferManager(_FakeSession())
+    panel.bind(mgr)
+    dl = lambda n: os.path.join(tq, "dl", n)     # noqa: E731
+    jobs = [mgr.enqueue("up", os.path.join(tq, "b.txt"), "b.txt"),
+            mgr.enqueue("down", dl("a10.bin"), "a10.bin"),
+            mgr.enqueue("down", dl("a2.bin"), "a2.bin"),
+            mgr.enqueue("up", os.path.join(tq, "fail-x.bin"), "fail-x.bin"),
+            mgr.enqueue("up", os.path.join(tq, "slow-one.bin"), "slow-one.bin"),
+            mgr.enqueue("down", dl("queued.txt"), "queued.txt")]
+    check("四个已结束 + 一个传输中 + 一个排队",
+          wait_until(lambda: all(j.finished for j in jobs[:4]) and jobs[4].status == "传输中"
+                     and jobs[5].status == "排队中", 8), [j.status for j in jobs])
+    panel._refresh()                                  # 面板自己 300ms 才刷一次，这里立刻刷
+    # 取某一列的全部单元格；空格子给 None（修复前只有 6 列，这样会报一条条 FAIL 而不是一上来就崩）
+    col = lambda c: [(panel.model.item(r, c).text() if panel.model.item(r, c) else None)   # noqa: E731
+                     for r in range(panel.model.rowCount())]
+    hh = panel.view.horizontalHeader()
+    ENQ = ["b.txt", "a10.bin", "a2.bin", "fail-x.bin", "slow-one.bin", "queued.txt"]
+    T_ASC = ["b.txt", "a10.bin", "a2.bin", "fail-x.bin", "slow-one.bin", "queued.txt"]
+    T_DESC = ["fail-x.bin", "a2.bin", "a10.bin", "b.txt", "slow-one.bin", "queued.txt"]
+    check("列：文件 / 方向 / 大小 / 进度 / 速度 / 状态 / 完成时间",
+          [panel.model.headerData(c, Qt.Orientation.Horizontal, Qt.ItemDataRole.DisplayRole)
+           for c in range(panel.model.columnCount())]
+          == ["文件", "方向", "大小", "进度", "速度", "状态", "完成时间"],
+          [_COLS, panel.model.columnCount()])
+    check("缺省按入队先后，没有排序指示", col(0) == ENQ and not hh.isSortIndicatorShown(), col(0))
+    tcol = col(6)
+    check("已结束的任务有完成时间（月-日 时:分:秒），没结束的没有",
+          all(t is not None and re.match(r"^\d\d-\d\d \d\d:\d\d:\d\d$", t) for t in tcol[:4])
+          and tcol[4:] == ["", ""], tcol)
+    check("完成时间和任务自己的结束时刻对得上",
+          bool(tcol[0]) and tcol[0] == time.strftime("%m-%d %H:%M:%S", time.localtime(jobs[0].end_time)),
+          (tcol[0], jobs[0].end_time))
+
+    def click_header(c):
+        x = hh.sectionViewportPosition(c) + hh.sectionSize(c) // 2
+        click(hh.viewport(), x, max(2, hh.height() // 2))
+        pump(40)
+
+    click_header(0)
+    check("点「文件」：自然序升序（a2 排在 a10 前面）+ 升序指示",
+          col(0) == ["a2.bin", "a10.bin", "b.txt", "fail-x.bin", "queued.txt", "slow-one.bin"]
+          and hh.isSortIndicatorShown() and hh.sortIndicatorSection() == 0
+          and hh.sortIndicatorOrder() == Qt.SortOrder.AscendingOrder, col(0))
+    click_header(0)
+    check("再点「文件」：降序", col(0) == ["slow-one.bin", "queued.txt", "fail-x.bin", "b.txt",
+                                          "a10.bin", "a2.bin"]
+          and hh.sortIndicatorOrder() == Qt.SortOrder.DescendingOrder, col(0))
+    click_header(0)
+    check("第三下点「文件」：回到入队先后，指示消失", col(0) == ENQ and not hh.isSortIndicatorShown(), col(0))
+    click_header(6)
+    check("点「完成时间」：早完成的在前，没结束的排在最后", col(0) == T_ASC, col(0))
+    click_header(6)
+    check("再点「完成时间」：晚完成的在前，没结束的仍然排在最后", col(0) == T_DESC, col(0))
+    click_header(2)
+    check("点「大小」：按字节数排（不是按文字排）",
+          col(0) == ["fail-x.bin", "queued.txt", "a2.bin", "b.txt", "a10.bin", "slow-one.bin"], col(0))
+    click_header(5)
+    check("点「状态」：排队 / 传输中 → 失败 → 已取消 → 完成",
+          col(0) == ["queued.txt", "slow-one.bin", "fail-x.bin", "b.txt", "a10.bin", "a2.bin"], col(0))
+    click_header(1)
+    check("点「方向」：上传在前、下载在后",
+          col(0) == ["b.txt", "fail-x.bin", "slow-one.bin", "a10.bin", "a2.bin", "queued.txt"], col(0))
+
+    def rows_ok():
+        """每一行的七格说的是同一个任务，_row_map 也指着这个任务。"""
+        by_name = {j.name: j for j in mgr.jobs}
+        for r in range(panel.model.rowCount()):
+            j = by_name.get(col(0)[r])
+            if (j is None or col(5)[r] != j.status or bool(col(6)[r]) != (j.end_time is not None)
+                    or panel.model.item(r, 0).data(Qt.ItemDataRole.UserRole) != j.id
+                    or panel._row_map.get(j.id) != r):
+                return False
+        return True
+
+    check("排序之后每一行仍然是同一个任务的七格（右键菜单按行找任务才找得对）", rows_ok(), [col(0), col(5)])
+    a2 = next(j for j in mgr.jobs if j.name == "a2.bin")
+    panel._remove(a2)
+    check("排序状态下「从列表移除」：少一行，其余任务的行都对得上",
+          panel.model.rowCount() == 5 and "a2.bin" not in col(0) and rows_ok(), [col(0), col(5)])
+
+    # 下面两项必须在 slow-one 还在传的时候做（它要传 10 秒）；新入队那项放在队列空了以后
+    click_header(5)                      # 状态升序
+    check("此时 slow-one 还在传输中、queued.txt 还在排队",
+          jobs[4].status == "传输中" and jobs[5].status == "排队中", [j.status for j in jobs])
+    mgr.cancel(jobs[5])
+    panel._refresh()
+    q = col(0).index("queued.txt")
+    check("排队中被取消的任务：状态已取消、有完成时间", col(5)[q] == "已取消" and bool(col(6)[q]),
+          (col(5)[q], col(6)[q]))
+    from PySide6.QtCore import QItemSelectionModel       # noqa: E402
+    sm = panel.view.selectionModel()
+    r = col(0).index("slow-one.bin")
+    sm.select(panel.model.index(r, 0), QItemSelectionModel.SelectionFlag.Select
+              | QItemSelectionModel.SelectionFlag.Rows)
+    pump(30)
+    mgr.cancel(jobs[4])
+    panel._refresh()
+    pump(30)
+    check("行随状态挪动时，选中的还是原来那个任务",
+          [col(0)[i.row()] for i in sm.selectedRows()] == ["slow-one.bin"]
+          and col(0) == ["fail-x.bin", "slow-one.bin", "queued.txt", "b.txt", "a10.bin"],
+          (col(0), [i.row() for i in sm.selectedRows()]))
+    check("传输中被取消的任务也有完成时间",
+          jobs[4].end_time is not None and bool(col(6)[col(0).index("slow-one.bin")]), col(6))
+    wait_until(lambda: not mgr._worker.is_alive() or mgr._queue == [], 5)   # 慢任务停了，队列空了
+    click_header(0)                      # 文件名升序
+    j7 = mgr.enqueue("down", dl("a1.bin"), "a1.bin")
+    check("新入队的小任务马上传完", wait_until(lambda: j7.finished, 5), j7.status)
+    panel._refresh()
+    check("排序状态下新入队的任务出现在它该在的位置（不是简单追加到末尾）",
+          col(0)[:2] == ["a1.bin", "a10.bin"], col(0))
+    check("转了一圈之后每一行仍然对得上", rows_ok(), [col(0), col(5)])
+    click_header(5)                      # 状态升序
+    click_header(5)                      # 状态降序
+    click_header(5)                      # 回到入队先后
+    check("回到入队先后，行依然正确",
+          col(0) == [n for n in ENQ if n != "a2.bin"] + ["a1.bin"] and rows_ok()
+          and not hh.isSortIndicatorShown(), col(0))
+    mgr.close()
+    wait_until(lambda: not mgr._worker.is_alive(), 8)
+    panel.close()
+
+    # ================= K. 标签页重命名（右键菜单 / 双击） =================
+    print("== K. 标签页重命名 ==", flush=True)
+    from PySide6.QtTest import QTest                          # noqa: E402
+    from PySide6.QtGui import QFocusEvent                     # noqa: E402
+    from PySide6.QtWidgets import QLineEdit                   # noqa: E402
+    win.connect_rec(recs["telnet"])
+    v1 = win.active_view()
+    win.connect_rec(recs["telnet"])
+    v2 = win.active_view()
+    default = v2.display_name()
+    tb = win.tabs.tabBar()
+    idx, i1 = win.tabs.indexOf(v2), win.tabs.indexOf(v1)
+    L = Qt.MouseButton.LeftButton
+
+    def editor():
+        e = win._tab_editor
+        return e[0] if e else None
+
+    def enter(e):
+        QTest.keyClick(e, Qt.Key.Key_Return)
+        pump(40)
+
+    items = win._tab_menu_items(v2)
+    check("标签右键菜单：「重命名标签页」；没改过名时没有「恢复默认名称」",
+          [t for t, _f in items] == ["重命名标签页"], items)
+    check("标签栏右键走自己的菜单（不是默认菜单）",
+          tb.contextMenuPolicy() == Qt.ContextMenuPolicy.CustomContextMenu)
+    win._tab_menu(QPoint(-5, -5))                    # 点在标签栏空白处：不该弹任何东西
+    win.rename_tab(idx)
+    ed = editor()
+    check("开始重命名：标签上盖着输入框，预填当前名字并全选",
+          isinstance(ed, QLineEdit) and ed.parentWidget() is tb and ed.text() == default
+          and ed.hasSelectedText() and tb.tabRect(idx).contains(ed.geometry()),
+          (type(ed).__name__, getattr(ed, "text", lambda: None)(), tb.tabRect(idx),
+           getattr(ed, "geometry", lambda: None)()))
+    win.rename_tab(idx)
+    check("已经在改名时不会再开第二个输入框", editor() is ed)
+    ed.setText("生产交换机")
+    enter(ed)
+    check("回车确认 → 标签名变了，提示跟着变，输入框收起",
+          win.tabs.tabText(idx) == "生产交换机" and "生产交换机" in win.tabs.tabToolTip(idx)
+          and editor() is None and v2.custom_name == "生产交换机" and v2.display_name() == "生产交换机",
+          (win.tabs.tabText(idx), win.tabs.tabToolTip(idx)))
+    check("别的标签不受影响", win.tabs.tabText(i1) == default, win.tabs.tabText(i1))
+    win.activateWindow()
+    pump(30)
+    if win.isActiveWindow():
+        check("确认后焦点回到终端", v2.terminal.hasFocus())
+    else:
+        # 离屏平台下窗口成不了活动窗口，setFocus 不产生真的焦点转移：焦点归属只在真窗口里成立
+        check("（离屏下窗口不是活动窗口，焦点归属无法在这里验）", True)
+    check("改名不写回会话记录（只是这个标签页的名字）",
+          (store.get("t_tel") or {}).get("name") == "交换机", store.get("t_tel"))
+    win.rename_tab(idx)
+    editor().setText("不该生效")
+    QTest.keyClick(editor(), Qt.Key.Key_Escape)
+    pump(40)
+    check("Esc 取消：名字不变、输入框收起",
+          win.tabs.tabText(idx) == "生产交换机" and editor() is None, win.tabs.tabText(idx))
+    win.rename_tab(idx)
+    editor().setText("失焦确认")
+    # 点别处 = 输入框失焦（离屏下用失焦事件模拟）
+    QCoreApplication.sendEvent(editor(), QFocusEvent(QEvent.Type.FocusOut))
+    pump(40)
+    check("点别处（输入框失焦）也算确认", win.tabs.tabText(idx) == "失焦确认" and editor() is None,
+          (win.tabs.tabText(idx), editor()))
+    win._refresh_tab(v2)
+    win.on_session_state(v2, "connecting")
+    win.on_session_state(v2, "connected")
+    check("状态刷新、重新连接都不覆盖手动改过的名字", win.tabs.tabText(idx) == "失焦确认",
+          win.tabs.tabText(idx))
+    c = tb.tabRect(idx).center()
+    mouse(tb, QEvent.Type.MouseButtonDblClick, c.x(), c.y(), L)
+    pump(40)
+    check("双击标签 → 进入重命名，预填现在的名字",
+          editor() is not None and editor().text() == "失焦确认", editor())
+    editor().setText("")
+    enter(editor())
+    check("清空后回车 → 恢复默认名字",
+          win.tabs.tabText(idx) == default and v2.custom_name is None and editor() is None,
+          (win.tabs.tabText(idx), v2.custom_name))
+    win.rename_tab(idx)
+    editor().setText("再改一次")
+    enter(editor())
+    items = win._tab_menu_items(v2)
+    check("改过名后右键菜单多出「恢复默认名称」",
+          [t for t, _f in items] == ["重命名标签页", "恢复默认名称"], items)
+    dict(items)["恢复默认名称"]()
+    check("恢复默认名称", win.tabs.tabText(idx) == default and v2.custom_name is None,
+          (win.tabs.tabText(idx), v2.custom_name))
+    win.rename_tab(idx)
+    win._close_tab(idx)
+    pump(60)
+    check("正在改名时关掉标签：改名作废，不出错",
+          win._tab_editor is None and win.tabs.indexOf(v2) == -1, win._tab_editor)
+    win._close_view(v1)
+    check("两个标签都关了，回到欢迎页", win.tabs.count() == 0 and win.stack.currentIndex() == 0,
+          (win.tabs.count(), win.stack.currentIndex()))
+
+    # ================= L. 2026-12-22 三条：浅色进度填充 / 工具栏顺序 / 关于日期 =================
+    print("== L. 浅色进度填充 / 工具栏顺序 / 关于日期 ==", flush=True)
+    from PySide6.QtWidgets import QWidgetAction, QTableView, QHeaderView       # noqa: E402
+    from PySide6.QtGui import QStandardItem, QStandardItemModel              # noqa: E402
+    from app.transfer import _ProgressDelegate
+    import app.mainwindow as mw
+
+    # ---- 1. 进度填充色：浅色比 accent 浅一档，深色不变 ----
+    was_mode = theme.get_mode()
+    theme.set_mode("light")
+    check("浅色：进度填充 prog_fill 比 accent 浅（不再整格实心深蓝）",
+          theme.U("prog_fill") != theme.U("accent")
+          and QColor(theme.U("prog_fill")).lightness() > QColor(theme.U("accent")).lightness(),
+          (theme.U("prog_fill"), theme.U("accent")))
+    theme.set_mode("dark")
+    check("深色：prog_fill = accent，观感不变",
+          theme.U("prog_fill") == theme.U("accent"), (theme.U("prog_fill"), theme.U("accent")))
+    theme.set_mode("light")
+    tv = QTableView()
+    m2 = QStandardItemModel(0, 1)
+    it = QStandardItem()
+    m2.appendRow([it])
+    it.setData(1.0, Qt.ItemDataRole.UserRole)
+    tv.setModel(m2)
+    tv.setItemDelegateForColumn(0, _ProgressDelegate(tv))
+    tv.verticalHeader().setVisible(False)
+    tv.verticalHeader().setDefaultSectionSize(24)
+    tv.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+    tv.resize(200, 60)
+    tv.show()
+    pump(30)
+    cell = tv.visualRect(m2.index(0, 0))
+    # visualRect 给的是 viewport 坐标，必须抓 viewport（抓 tv 会把表头也带上，
+    # 取样点就落到表头底色上了——2026-12-22 实测踩坑）
+    probe = lambda img: QColor(img.pixel(cell.left() + 8, cell.center().y()))   # noqa: E731
+    p1 = probe(tv.viewport().grab().toImage())
+    check("浅色渲染：进度格填充像素 = prog_fill（不是 accent）",
+          p1 == QColor(theme.U("prog_fill")), (p1.name(), theme.U("prog_fill")))
+    theme.set_mode("dark")
+    p2 = probe(tv.viewport().grab().toImage())
+    check("深色渲染：填充像素 = accent（prog_fill=accent）",
+          p2 == QColor(theme.U("accent")), (p2.name(), theme.U("accent")))
+    tv.close()
+    theme.set_mode(was_mode)
+
+    # ---- 2. 工具栏顺序：新建会话、会话栏、本地终端 ----
+    items = []
+    for a in win.tb.actions():
+        if a.isSeparator():
+            continue
+        w = a.defaultWidget() if isinstance(a, QWidgetAction) else None
+        # 弹簧（expanding spacer）是裸 QWidget，没有 .text()，要 getattr 兜底
+        t = (getattr(w, "text", lambda: "")() if w is not None else a.text()) or ""
+        if t:
+            items.append(t)
+    check("工具栏前三：新建会话、会话栏、本地终端",
+          items[:3] == ["新建会话", "会话栏", "本地终端"], items)
+    check("工具栏整体顺序（后面各项不变）",
+          items == ["新建会话", "会话栏", "本地终端", "传输队列", "记录日志", "A-", "A+", "设置", "关于"],
+          items)
+
+    # ---- 3. 关于里的最新版修改日期 ----
+    txt = mw._about_text()
+    check("关于里有一行「最新版本修改日期」",
+          ("最新版本修改日期：" + mw.APP_BUILD_DATE) in txt, txt[:120])
+    check("日期格式是 yyyy.mm.dd",
+          re.fullmatch(r"\d{4}\.\d{2}\.\d{2}", mw.APP_BUILD_DATE) is not None, mw.APP_BUILD_DATE)
+
+    win.grab()
     check("整个过程 Qt 槽函数 / paintEvent 没有抛异常", QT_ERRORS == [], QT_ERRORS[:3])
     win.grab()
     win.close()
